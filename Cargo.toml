@@ -1,0 +1,13 @@
+[package]
+name = "i_can_read"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+can-dbc = "10.0.0"
+flate2 = "1.0"
+gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
+rayon = "1.10"
+
+[build-dependencies]
+embed-resource = "3"
