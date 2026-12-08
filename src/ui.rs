@@ -165,7 +165,7 @@ impl CanReadApp {
             prompt: Some(
                 match target {
                     FileTarget::Dbc => "选择 DBC 文件 (*.dbc)",
-                    FileTarget::Log => "选择日志文件 (*.asc, *.trc, *.blf)",
+                    FileTarget::Log => "选择日志文件 (*.asc, *.trc, *.blf, *.gz, *.zip)",
                 }
                 .into(),
             ),
@@ -180,7 +180,9 @@ impl CanReadApp {
                 this.update_in(cx, |this, _, cx| {
                     this.status = match target {
                         FileTarget::Dbc => "DBC 文件仅支持 .dbc".to_string(),
-                        FileTarget::Log => "日志文件仅支持 .asc / .trc / .blf".to_string(),
+                        FileTarget::Log => {
+                            "日志文件仅支持 .asc / .trc / .blf / .gz / .zip".to_string()
+                        }
                     };
                     cx.notify();
                 })
@@ -1616,7 +1618,7 @@ fn format_raw_point(point: &ChartPoint) -> ChartPoint {
 fn filter_paths(target: FileTarget, paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
     let extensions: &[&str] = match target {
         FileTarget::Dbc => &["dbc"],
-        FileTarget::Log => &["asc", "trc", "blf"],
+        FileTarget::Log => &["asc", "trc", "blf", "gz", "zip"],
     };
 
     let mut kept = Vec::new();

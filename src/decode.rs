@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::fs::File;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use can_dbc::{ByteOrder, Dbc, MessageId, ValueType};
+use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
+use zip::ZipArchive;
 
 use crate::error::{Error, Result};
 use crate::frame::{CanFrame, CanFrameSource};
@@ -132,8 +135,8 @@ pub struct ScanResult {
 
 #[derive(Clone, Default)]
 struct MinuteBucket {
-    min: f64,
-    max: f64,
+    min_value: f64,
+    max_value: f64,
     sum: f64,
     count: u64,
 }
@@ -141,11 +144,11 @@ struct MinuteBucket {
 impl MinuteBucket {
     fn update(&mut self, value: f64) {
         if self.count == 0 {
-            self.min = value;
-            self.max = value;
+            self.min_value = value;
+            self.max_value = value;
         } else {
-            self.min = self.min.min(value);
-            self.max = self.max.max(value);
+            self.min_value = self.min_value.min(value);
+            self.max_value = self.max_value.max(value);
         }
         self.sum += value;
         self.count += 1;
@@ -167,14 +170,20 @@ pub fn scan_logs(
 ) -> Result<ScanResult> {
     let scans = paths
         .par_iter()
-        .map(|path| scan_log_file(path, catalog, selected))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|path| scan_log_path(path, catalog, selected))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
 
     Ok(merge_scans(scans))
 }
 
-fn scan_log_file(path: &Path, catalog: &SignalCatalog, selected: &[usize]) -> Result<FileScan> {
-    let mut reader = open_reader(path)?;
+fn scan_log_path(
+    path: &Path,
+    catalog: &SignalCatalog,
+    selected: &[usize],
+) -> Result<Vec<FileScan>> {
     let mut selected_mask = vec![false; catalog.signals.len()];
     for &index in selected {
         if let Some(slot) = selected_mask.get_mut(index) {
@@ -182,14 +191,27 @@ fn scan_log_file(path: &Path, catalog: &SignalCatalog, selected: &[usize]) -> Re
         }
     }
 
-    let mut raw_points: Vec<Vec<(u64, f64)>> =
-        (0..catalog.signals.len()).map(|_| Vec::new()).collect();
-    let mut minute_buckets: Vec<BTreeMap<u64, MinuteBucket>> = (0..catalog.signals.len())
-        .map(|_| BTreeMap::new())
-        .collect();
-    let mut hour_buckets: Vec<BTreeMap<u64, MinuteBucket>> = (0..catalog.signals.len())
-        .map(|_| BTreeMap::new())
-        .collect();
+    match extension(path).as_str() {
+        "gz" => scan_gzip(path, &selected_mask, catalog),
+        "zip" => scan_zip(path, &selected_mask, catalog),
+        _ => {
+            let mut reader = open_reader(path)?;
+            Ok(vec![scan_reader(reader.as_mut(), catalog, &selected_mask)?])
+        }
+    }
+}
+
+fn scan_reader(
+    reader: &mut dyn CanFrameSource,
+    catalog: &SignalCatalog,
+    selected_mask: &[bool],
+) -> Result<FileScan> {
+    let signal_count = selected_mask.len();
+    let mut raw_points: Vec<Vec<(u64, f64)>> = (0..signal_count).map(|_| Vec::new()).collect();
+    let mut minute_buckets: Vec<BTreeMap<u64, MinuteBucket>> =
+        (0..signal_count).map(|_| BTreeMap::new()).collect();
+    let mut hour_buckets: Vec<BTreeMap<u64, MinuteBucket>> =
+        (0..signal_count).map(|_| BTreeMap::new()).collect();
 
     let mut first_ns = None;
     let mut last_ns = None;
@@ -281,8 +303,8 @@ fn scan_log_file(path: &Path, catalog: &SignalCatalog, selected: &[usize]) -> Re
                 timestamp_ns: minute * MINUTE_NS,
                 time: minute.to_string(),
                 value: bucket.mean(),
-                min: bucket.min,
-                max: bucket.max,
+                min: bucket.min_value,
+                max: bucket.max_value,
                 count: bucket.count,
             })
             .collect();
@@ -304,8 +326,8 @@ fn scan_log_file(path: &Path, catalog: &SignalCatalog, selected: &[usize]) -> Re
                 timestamp_ns: hour * HOUR_NS,
                 time: hour.to_string(),
                 value: bucket.mean(),
-                min: bucket.min,
-                max: bucket.max,
+                min: bucket.min_value,
+                max: bucket.max_value,
                 count: bucket.count,
             })
             .collect();
@@ -378,11 +400,11 @@ fn merge_buckets(
             for point in series.points {
                 let bucket = target.entry(point.timestamp_ns / bucket_ns).or_default();
                 if bucket.count == 0 {
-                    bucket.min = point.min;
-                    bucket.max = point.max;
+                    bucket.min_value = point.min;
+                    bucket.max_value = point.max;
                 } else {
-                    bucket.min = bucket.min.min(point.min);
-                    bucket.max = bucket.max.max(point.max);
+                    bucket.min_value = bucket.min_value.min(point.min);
+                    bucket.max_value = bucket.max_value.max(point.max);
                 }
                 bucket.sum += point.value * point.count as f64;
                 bucket.count += point.count;
@@ -399,8 +421,8 @@ fn merge_buckets(
                     timestamp_ns: bucket_index * bucket_ns,
                     time: bucket_index.to_string(),
                     value: bucket.mean(),
-                    min: bucket.min,
-                    max: bucket.max,
+                    min: bucket.min_value,
+                    max: bucket.max_value,
                     count: bucket.count,
                 })
                 .collect();
@@ -414,21 +436,98 @@ fn merge_buckets(
     series
 }
 
-fn open_reader(path: &Path) -> Result<Box<dyn CanFrameSource>> {
-    let extension = path
-        .extension()
+fn scan_gzip(
+    path: &Path,
+    selected_mask: &[bool],
+    catalog: &SignalCatalog,
+) -> Result<Vec<FileScan>> {
+    match extension(&path.with_extension("")).as_str() {
+        "asc" => {
+            let mut reader = AscReader::new(open_gzip(path)?);
+            Ok(vec![scan_reader(&mut reader, catalog, selected_mask)?])
+        }
+        "trc" => {
+            let mut reader = TrcReader::new(open_gzip(path)?);
+            Ok(vec![scan_reader(&mut reader, catalog, selected_mask)?])
+        }
+        "blf" => {
+            let mut reader = BlfReader::new(open_gzip(path)?)?;
+            Ok(vec![scan_reader(&mut reader, catalog, selected_mask)?])
+        }
+        _ => Err(unsupported_log(
+            "gzip 文件名应以 .asc.gz / .trc.gz / .blf.gz 结尾",
+        )),
+    }
+}
+
+fn open_gzip(path: &Path) -> io::Result<BufReader<MultiGzDecoder<BufReader<File>>>> {
+    Ok(BufReader::new(MultiGzDecoder::new(BufReader::new(
+        File::open(path)?,
+    ))))
+}
+
+fn scan_zip(path: &Path, selected_mask: &[bool], catalog: &SignalCatalog) -> Result<Vec<FileScan>> {
+    let mut archive = ZipArchive::new(File::open(path)?).map_err(zip_error)?;
+    let mut scans = Vec::new();
+
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(zip_error)?;
+        if entry.is_dir() {
+            continue;
+        }
+
+        let name = entry.name().map_err(zip_error)?.into_owned();
+        if name.starts_with("__MACOSX/") {
+            continue;
+        }
+
+        match extension(Path::new(&name)).as_str() {
+            "asc" => {
+                let mut reader = AscReader::new(BufReader::new(entry));
+                scans.push(scan_reader(&mut reader, catalog, selected_mask)?);
+            }
+            "trc" => {
+                let mut reader = TrcReader::new(BufReader::new(entry));
+                scans.push(scan_reader(&mut reader, catalog, selected_mask)?);
+            }
+            "blf" => {
+                let mut reader = BlfReader::new(BufReader::new(entry))?;
+                scans.push(scan_reader(&mut reader, catalog, selected_mask)?);
+            }
+            _ => {}
+        }
+    }
+
+    if scans.is_empty() {
+        return Err(unsupported_log(
+            "ZIP 中没有可读取的 .asc / .trc / .blf 日志",
+        ));
+    }
+
+    Ok(scans)
+}
+
+fn zip_error(error: zip::result::ZipError) -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn unsupported_log(message: &str) -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
 
-    match extension.as_str() {
+fn open_reader(path: &Path) -> Result<Box<dyn CanFrameSource>> {
+    match extension(path).as_str() {
         "asc" => Ok(Box::new(AscReader::open(path)?)),
         "trc" => Ok(Box::new(TrcReader::open(path)?)),
         "blf" => Ok(Box::new(BlfReader::open(path)?)),
-        _ => Err(Error::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported log format",
-        ))),
+        _ => Err(unsupported_log("不支持的日志格式")),
     }
 }
 
@@ -575,5 +674,77 @@ mod tests {
         assert_eq!(series[0].points[0].max, 22.0);
         assert!((series[0].points[0].value - 40.0 / 3.0).abs() < 1e-9);
         assert_eq!(series[0].points[0].count, 3);
+    }
+
+    #[test]
+    fn scans_gzip_and_multi_entry_zip_logs() {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use flate2::{Compression, write::GzEncoder};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let directory = std::env::temp_dir().join(format!(
+            "ican_read_zip_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let mut catalog = SignalCatalog::default();
+        catalog.signals.push(SignalDef {
+            name: "Speed".into(),
+            unit: String::new(),
+            start_bit: 0,
+            size: 8,
+            byte_order: ByteOrder::LittleEndian,
+            value_type: ValueType::Unsigned,
+            factor: 1.0,
+            offset: 0.0,
+        });
+        catalog
+            .by_message
+            .insert(MessageId::Standard(0x100), vec![0]);
+
+        let header =
+            "date Thu Dec 03 10:00:00 2026\nbase hex timestamps absolute\nBegin Triggerblock\n";
+        let footer = "End Triggerblock\n";
+        let asc = |timestamp: &str, value: u8| {
+            format!("{header}{timestamp} 1 100 Rx d 8 {value:02X} 00 00 00 00 00 00 00\n{footer}")
+        };
+
+        let gzip_path = directory.join("a.asc.gz");
+        let mut gzip = GzEncoder::new(File::create(&gzip_path).unwrap(), Compression::default());
+        gzip.write_all(asc("0.000000", 10).as_bytes()).unwrap();
+        gzip.write_all(asc("0.100000", 20).as_bytes()).unwrap();
+        gzip.finish().unwrap();
+
+        let zip_path = directory.join("b.zip");
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, timestamp, value) in [
+            ("b1.asc", "0.200000", 30),
+            ("b2.asc", "0.300000", 40),
+            ("b3.asc", "0.400000", 50),
+            ("b4.asc", "0.500000", 60),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(asc(timestamp, value).as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let result = scan_logs(&[gzip_path, zip_path], &catalog, &[0]).unwrap();
+        assert_eq!(result.start_ns, Some(0));
+        assert_eq!(result.end_ns, Some(500_000_000));
+        let values = result.raw[0]
+            .points
+            .iter()
+            .map(|point| point.value)
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
