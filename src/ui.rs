@@ -9,13 +9,14 @@ use can_dbc::Dbc;
 use gpui_kit::base::{Disableable as _, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::{
     component::{
-        ActiveTheme, Icon, IconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme, Icon, IconName, Sizable as _, WindowExt,
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         chart::{AreaChart, CandlestickChart, LineChart},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
         list::ListItem,
+        notification::NotificationType,
         scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
         spinner::Spinner,
         tab::{Tab, TabBar},
@@ -84,6 +85,7 @@ struct CanReadApp {
     data_generation: u64,
     is_decoding: bool,
     parsing_dbc: bool,
+    show_help: bool,
     status: String,
     search_input: Entity<InputState>,
     tree_state: Entity<TreeState>,
@@ -100,7 +102,6 @@ struct CanReadApp {
     active_tab: usize,
     next_view_id: usize,
     next_chart_index: usize,
-    next_table_index: usize,
 }
 
 impl CanReadApp {
@@ -122,7 +123,6 @@ impl CanReadApp {
                     this.scroll_table_to_search(cx);
                 }
             });
-
         Self {
             dbc_path: None,
             log_paths: Vec::new(),
@@ -137,6 +137,7 @@ impl CanReadApp {
             data_generation: 0,
             is_decoding: false,
             parsing_dbc: false,
+            show_help: false,
             status: "选择 DBC 和日志文件后点击解析".to_string(),
             search_input,
             tree_state,
@@ -153,8 +154,16 @@ impl CanReadApp {
             active_tab: 0,
             next_view_id: 0,
             next_chart_index: 0,
-            next_table_index: 0,
         }
+    }
+
+    fn show_error(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        message: impl Into<SharedString>,
+    ) {
+        window.push_notification((NotificationType::Error, message), cx);
     }
 
     fn pick_file(&mut self, target: FileTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -177,13 +186,12 @@ impl CanReadApp {
             };
             let (paths, ignored) = filter_paths(target, paths);
             if paths.is_empty() {
-                this.update_in(cx, |this, _, cx| {
-                    this.status = match target {
-                        FileTarget::Dbc => "DBC 文件仅支持 .dbc".to_string(),
-                        FileTarget::Log => {
-                            "日志文件仅支持 .asc / .trc / .blf / .gz / .zip".to_string()
-                        }
+                this.update_in(cx, |this, window, cx| {
+                    let message = match target {
+                        FileTarget::Dbc => "DBC 文件仅支持 .dbc",
+                        FileTarget::Log => "日志文件仅支持 .asc / .trc / .blf / .gz / .zip",
                     };
+                    this.show_error(window, cx, message);
                     cx.notify();
                 })
                 .ok();
@@ -227,13 +235,11 @@ impl CanReadApp {
 
     fn parse_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dbc_path) = &self.dbc_path else {
-            self.status = "请先选择 DBC 文件".to_string();
-            cx.notify();
+            self.show_error(window, cx, "请先选择 DBC 文件");
             return;
         };
         if self.log_paths.is_empty() {
-            self.status = "请先选择日志文件".to_string();
-            cx.notify();
+            self.show_error(window, cx, "请先选择日志文件");
             return;
         }
 
@@ -250,7 +256,7 @@ impl CanReadApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
 
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.parsing_dbc = false;
                 if this.data_generation != generation {
                     return;
@@ -278,12 +284,15 @@ impl CanReadApp {
                         *this.hover_state.borrow_mut() = HoverState::default();
                         *this.pan_state.borrow_mut() = PanState::default();
                         this.table_rows_dirty = true;
+                        if !this.tabs.iter().any(|tab| tab.kind == ViewKind::Chart) {
+                            this.new_view(ViewKind::Chart, window, cx);
+                        }
                         this.rebuild_tree(cx);
                         this.status = format!(
                             "已解析 {signal_count} 个信号 / {group_count} 个报文，日志: {log_name}"
                         );
                     }
-                    Err(err) => this.status = err,
+                    Err(err) => this.show_error(window, cx, err),
                 }
 
                 cx.notify();
@@ -350,24 +359,31 @@ impl CanReadApp {
     }
 
     fn visible_signal_indices(&self) -> Vec<usize> {
-        self.active_tab()
-            .map(|tab| {
-                tab.signals
-                    .iter()
-                    .filter(|signal| signal.visible)
-                    .map(|signal| signal.index)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(index) = self.signal_source_index() else {
+            return Vec::new();
+        };
+        self.tabs[index]
+            .signals
+            .iter()
+            .filter(|signal| signal.visible)
+            .map(|signal| signal.index)
+            .collect()
+    }
+
+    fn signal_source_index(&self) -> Option<usize> {
+        match self.active_tab()?.kind {
+            ViewKind::Chart => Some(self.active_tab),
+            ViewKind::Table => self.table_source_index(),
+        }
     }
 
     fn set_signal_visible(&mut self, index: usize, visible: bool) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(source_index) = self.signal_source_index() else {
             return;
         };
-        if tab.kind != ViewKind::Chart {
+        let Some(tab) = self.tabs.get_mut(source_index) else {
             return;
-        }
+        };
 
         if let Some(signal) = tab.signals.iter_mut().find(|signal| signal.index == index) {
             signal.visible = visible;
@@ -380,7 +396,10 @@ impl CanReadApp {
     }
 
     fn remove_signal(&mut self, index: usize) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(source_index) = self.signal_source_index() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(source_index) else {
             return;
         };
         tab.signals.retain(|signal| signal.index != index);
@@ -390,7 +409,10 @@ impl CanReadApp {
     }
 
     fn move_signal(&mut self, index: usize, delta: isize) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(source_index) = self.signal_source_index() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(source_index) else {
             return;
         };
         let Some(from) = tab.signals.iter().position(|signal| signal.index == index) else {
@@ -408,15 +430,10 @@ impl CanReadApp {
         let source_id = self
             .active_tab()
             .filter(|tab| tab.kind == ViewKind::Table)
-            .and_then(|tab| tab.source_chart_id);
-
-        if let Some(source_id) = source_id {
-            self.tabs
-                .iter()
-                .position(|tab| tab.id == source_id && tab.kind == ViewKind::Chart)
-        } else {
-            self.tabs.iter().position(|tab| tab.kind == ViewKind::Chart)
-        }
+            .and_then(|tab| tab.source_chart_id)?;
+        self.tabs
+            .iter()
+            .position(|tab| tab.id == source_id && tab.kind == ViewKind::Chart)
     }
 
     fn table_signal_indices(&self) -> Vec<usize> {
@@ -577,7 +594,7 @@ impl CanReadApp {
         };
 
         let full_len = full_end - full_start;
-        let factor = if delta_y > 0. { 1.25 } else { 0.8 };
+        let factor = if delta_y > 0. { 0.8 } else { 1.25 };
         let len = (((end - start) as f64 * factor).round() as u64)
             .clamp(1_000_000, full_len.max(1_000_000));
 
@@ -686,7 +703,7 @@ impl CanReadApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
 
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.data_generation != generation {
                     return;
                 }
@@ -723,7 +740,7 @@ impl CanReadApp {
                         };
                     }
                     Err(err) => {
-                        this.status = format!("日志解析失败: {err}");
+                        this.show_error(window, cx, format!("日志解析失败: {err}"));
                     }
                 }
                 cx.notify();
@@ -733,28 +750,34 @@ impl CanReadApp {
         .detach();
     }
 
-    fn new_view(&mut self, kind: ViewKind) {
-        self.next_view_id += 1;
-        let id = self.next_view_id;
-        let source_chart_id = if kind == ViewKind::Table {
-            self.active_tab()
-                .filter(|tab| tab.kind == ViewKind::Chart)
-                .or_else(|| self.tabs.iter().find(|tab| tab.kind == ViewKind::Chart))
-                .map(|tab| tab.id)
-        } else {
-            None
-        };
-        let title = match kind {
+    fn new_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, source_chart_id) = match kind {
             ViewKind::Chart => {
                 self.next_chart_index += 1;
-                format!("图线视图{}", self.next_chart_index)
+                (format!("图线视图{}", self.next_chart_index), None)
             }
             ViewKind::Table => {
-                self.next_table_index += 1;
-                format!("表格视图{}", self.next_table_index)
+                let Some(chart_index) = self.signal_source_index() else {
+                    self.show_error(window, cx, "请先创建图线视图");
+                    return;
+                };
+                let chart_id = self.tabs[chart_index].id;
+                if let Some(existing) = self.tabs.iter().position(|tab| {
+                    tab.kind == ViewKind::Table && tab.source_chart_id == Some(chart_id)
+                }) {
+                    self.active_tab = existing;
+                    self.status = "该图线视图已有关联表格".to_string();
+                    return;
+                }
+                (
+                    format!("{} · 表格", self.tabs[chart_index].title),
+                    Some(chart_id),
+                )
             }
         };
 
+        self.next_view_id += 1;
+        let id = self.next_view_id;
         self.tabs.push(ViewTab {
             id,
             title,
@@ -785,6 +808,51 @@ impl CanReadApp {
         self.table_rows_dirty = true;
     }
 
+    fn help_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let steps = [
+            "1. 点击“读取 DBC”选择 DBC 文件。",
+            "2. 点击“读取日志”，可多选 ASC / TRC / BLF / GZIP / ZIP。",
+            "3. 点击“解析”，解析完成后会自动创建图线视图。",
+            "4. 在信号树中勾选信号；观察区可调整顺序或删除信号。",
+            "5. Ctrl + 鼠标滚轮缩放时间轴，拖拽图表平移。",
+            "6. 每个图线视图可创建一个关联表格，信号与图线视图同步。",
+        ];
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().background.opacity(0.8))
+            .child(
+                v_flex()
+                    .w(px(560.))
+                    .max_h(px(520.))
+                    .p_4()
+                    .gap_2()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .child(div().text_base().child("使用说明"))
+                    .children(steps.map(|step| div().text_sm().child(step)))
+                    .child(
+                        Button::new("close-help")
+                            .label("关闭")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_help = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn left_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let can_parse = self.dbc_path.is_some() && !self.log_paths.is_empty();
 
@@ -798,7 +866,34 @@ impl CanReadApp {
             .text_color(cx.theme().sidebar_foreground)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .child(div().text_base().child("iCanRead"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().text_base().child("iCanRead"))
+                    .child(
+                        Button::new("show-help")
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(cx.theme().accent)
+                                    .foreground(cx.theme().accent_foreground)
+                                    .hover(cx.theme().accent)
+                                    .hover_foreground(cx.theme().accent_foreground)
+                                    .active(cx.theme().accent),
+                            )
+                            .rounded(px(6.))
+                            .w(px(26.))
+                            .h(px(20.))
+                            .bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                            .tooltip("使用说明")
+                            .icon(IconName::Info)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_help = !this.show_help;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 h_flex()
                     .gap_1()
@@ -864,8 +959,8 @@ impl CanReadApp {
                                                     .child(Icon::new(IconName::ChartPie))
                                                     .child("新建图线视图"),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_view(ViewKind::Chart);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_view(ViewKind::Chart, window, cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -882,8 +977,8 @@ impl CanReadApp {
                                                     .child(Icon::new(IconName::LayoutDashboard))
                                                     .child("新建表格视图"),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_view(ViewKind::Table);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_view(ViewKind::Table, window, cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -949,14 +1044,10 @@ impl CanReadApp {
         let Some(catalog) = self.catalog.as_ref() else {
             return div().into_any_element();
         };
-        let Some(tab) = self.active_tab() else {
+        let Some(source_index) = self.signal_source_index() else {
             return div().into_any_element();
         };
-        if tab.kind != ViewKind::Chart {
-            return div().into_any_element();
-        }
-
-        let signals = tab.signals.clone();
+        let signals = self.tabs[source_index].signals.clone();
         let mut rows = v_flex().gap_1();
 
         for (position, observed) in signals.iter().enumerate() {
@@ -1550,7 +1641,8 @@ impl Render for CanReadApp {
         let tabs = self.tabs(cx);
         let content = self.content(cx);
 
-        h_flex()
+        let mut root = h_flex()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1562,7 +1654,13 @@ impl Render for CanReadApp {
                     .h_full()
                     .child(tabs)
                     .child(div().flex_1().min_h_0().child(content)),
-            )
+            );
+
+        if self.show_help {
+            root = root.child(self.help_overlay(cx));
+        }
+
+        root
     }
 }
 
