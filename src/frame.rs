@@ -50,4 +50,9 @@ impl CanFrame {
 
 pub trait CanFrameSource {
     fn next_frame_into(&mut self, out: &mut CanFrame) -> Result<bool>;
+
+    /// 文件头记录的采集起始时间，表示为 Unix 纳秒时间戳。
+    fn start_time_ns(&self) -> Option<i64> {
+        None
+    }
 }

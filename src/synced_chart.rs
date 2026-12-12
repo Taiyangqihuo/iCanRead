@@ -7,7 +7,9 @@ use gpui_kit::{
         ActiveTheme,
         chart::{AreaChart, CandlestickChart, LineChart},
         plot::{
-            Plot, PlotAppear, PlotElement, PlotHover, TooltipState,
+            Curve, Plot, PlotAppear, PlotElement, PlotHover, TooltipState, axis_gutter,
+            scale::{Scale, ScaleBand, ScaleLinear},
+            shape::Line,
             tooltip::{CrossLine, Dot, Tooltip},
         },
     },
@@ -33,10 +35,80 @@ pub struct ChartData {
 pub enum ChartInner {
     Line(LineChart<ChartPoint, String, f64>),
     Envelope(AreaChart<ChartPoint, String, f64>),
-    CandleRange(
-        CandlestickChart<ChartPoint, String, f64>,
-        CandlestickChart<ChartPoint, String, f64>,
-    ),
+    CandleRange(CandlestickChart<ChartPoint, String, f64>, MeanLine),
+}
+
+pub struct MeanLine {
+    data: Vec<ChartPoint>,
+    color: Hsla,
+}
+
+impl MeanLine {
+    pub fn new(data: Vec<ChartPoint>, color: Hsla) -> Self {
+        Self { data, color }
+    }
+}
+
+impl IntoElement for MeanLine {
+    type Element = PlotElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        PlotElement::new(self)
+    }
+}
+
+impl Plot for MeanLine {
+    fn prepaint(
+        &mut self,
+        _bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Vec<AnyElement> {
+        Vec::new()
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App) {
+        if self.data.len() < 2 {
+            return;
+        }
+
+        let height = bounds.size.height.as_f32() - axis_gutter(px(10.));
+        let x = ScaleBand::new(
+            self.data.iter().map(|point| point.time.clone()),
+            [0., bounds.size.width.as_f32()],
+        )
+        .max_band_width(30.)
+        .padding_inner(0.4)
+        .padding_outer(0.2);
+        let band_width = x.band_width();
+        let y = ScaleLinear::new(
+            self.data.iter().flat_map(|point| [point.max, point.min]),
+            [height, 10.],
+        );
+        let points = self
+            .data
+            .iter()
+            .filter_map(|point| {
+                Some((
+                    x.tick(&point.time)? + band_width / 2.,
+                    y.tick(&point.value)?,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        Line::new()
+            .data(points)
+            .x(|(x, _)| Some(*x))
+            .y(|(_, y)| Some(*y))
+            .stroke(self.color.opacity(0.65))
+            .stroke_width(px(2.))
+            .curve(Curve::Linear)
+            .paint(&bounds, window);
+    }
+
+    fn interactive(&self) -> bool {
+        false
+    }
 }
 
 impl ChartInner {

@@ -3409,6 +3409,7 @@ name = "i_can_read"
 version = "0.1.0"
 dependencies = [
  "can-dbc",
+ "chrono",
  "embed-resource",
  "flate2",
  "gpui-kit",

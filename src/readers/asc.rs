@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::error::{Error, LogFormat, ParseErrorKind, ParseLocation, Result};
 use crate::frame::{CanFrame, CanFrameSource};
+use crate::time::parse_asc_date;
 
 const FD_PAYLOAD_LEN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
 
@@ -14,6 +15,7 @@ pub struct AscReader<R> {
     base: u32,
     relative_timestamps: bool,
     last_timestamp_ns: u64,
+    start_time_ns: Option<i64>,
 }
 
 impl AscReader<BufReader<File>> {
@@ -31,11 +33,16 @@ impl<R: BufRead> AscReader<R> {
             base: 16,
             relative_timestamps: false,
             last_timestamp_ns: 0,
+            start_time_ns: None,
         }
     }
 }
 
 impl<R: BufRead> CanFrameSource for AscReader<R> {
+    fn start_time_ns(&self) -> Option<i64> {
+        self.start_time_ns
+    }
+
     fn next_frame_into(&mut self, out: &mut CanFrame) -> Result<bool> {
         loop {
             self.line.clear();
@@ -73,8 +80,14 @@ impl<R: BufRead> CanFrameSource for AscReader<R> {
                 continue;
             }
 
+            if first.eq_ignore_ascii_case(b"date") {
+                if self.start_time_ns.is_none() {
+                    self.start_time_ns = parse_asc_date(line);
+                }
+                continue;
+            }
+
             if first.eq_ignore_ascii_case(b"end")
-                || first.eq_ignore_ascii_case(b"date")
                 || first.eq_ignore_ascii_case(b"internal")
                 || first.eq_ignore_ascii_case(b"no")
             {
@@ -173,10 +186,10 @@ fn parse_classic(
         return Ok(None);
     }
 
-    if let Some(next) = tokens.peek() {
-        if is_direction(next) {
-            let _ = tokens.next();
-        }
+    if let Some(next) = tokens.peek()
+        && is_direction(next)
+    {
+        let _ = tokens.next();
     }
 
     let Some(marker) = tokens.next() else {
@@ -261,10 +274,10 @@ fn parse_fd(
         return Ok(None);
     }
 
-    if let Some(next) = tokens.peek() {
-        if is_direction(next) {
-            let _ = tokens.next();
-        }
+    if let Some(next) = tokens.peek()
+        && is_direction(next)
+    {
+        let _ = tokens.next();
     }
 
     let (id, is_extended) =
@@ -348,11 +361,11 @@ fn read_data(
     line_no: u64,
     data: &mut [u8; 64],
 ) -> Result<()> {
-    for index in 0..len as usize {
+    for slot in data.iter_mut().take(len as usize) {
         let token = tokens
             .next()
             .ok_or_else(|| asc_error(line_no, ParseErrorKind::InvalidPayload))?;
-        data[index] = parse_u8_radix(token, base)
+        *slot = parse_u8_radix(token, base)
             .ok_or_else(|| asc_error(line_no, ParseErrorKind::InvalidPayload))?;
     }
     Ok(())
@@ -468,15 +481,14 @@ fn parse_fd_data_header(tokens: &mut Tokens<'_>, line_no: u64) -> Result<(u8, u8
         .filter(|&value| value <= 64)
         .ok_or_else(|| asc_error(line_no, ParseErrorKind::InvalidPayload))?;
 
-    if first <= 15 {
-        if let Some(second_token) = tokens.peek() {
-            if let Some(second) = parse_u64_dec(second_token) {
-                if second <= 64 && u64::from(dlc_to_len(first as u8)) == second {
-                    let _ = tokens.next();
-                    return Ok((first as u8, second as u8));
-                }
-            }
-        }
+    if first <= 15
+        && let Some(second_token) = tokens.peek()
+        && let Some(second) = parse_u64_dec(second_token)
+        && second <= 64
+        && u64::from(dlc_to_len(first as u8)) == second
+    {
+        let _ = tokens.next();
+        return Ok((first as u8, second as u8));
     }
 
     let len = first as u8;

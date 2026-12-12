@@ -104,6 +104,7 @@ pub enum ChartMode {
 pub struct ChartPoint {
     pub timestamp_ns: u64,
     pub time: String,
+    pub has_date: bool,
     pub value: f64,
     pub min: f64,
     pub max: f64,
@@ -139,19 +140,21 @@ struct MinuteBucket {
     max_value: f64,
     sum: f64,
     count: u64,
+    has_date: bool,
 }
 
 impl MinuteBucket {
-    fn update(&mut self, value: f64) {
+    fn update(&mut self, value: f64, min: f64, max: f64, count: u64, has_date: bool) {
         if self.count == 0 {
-            self.min_value = value;
-            self.max_value = value;
+            self.min_value = min;
+            self.max_value = max;
+            self.has_date = has_date;
         } else {
-            self.min_value = self.min_value.min(value);
-            self.max_value = self.max_value.max(value);
+            self.min_value = self.min_value.min(min);
+            self.max_value = self.max_value.max(max);
         }
-        self.sum += value;
-        self.count += 1;
+        self.sum += value * count as f64;
+        self.count += count;
     }
 
     fn mean(&self) -> f64 {
@@ -201,13 +204,24 @@ fn scan_log_path(
     }
 }
 
+fn absolute_timestamp(relative_ns: u64, start_time_ns: Option<i64>) -> Result<(u64, bool)> {
+    let Some(start_time_ns) = start_time_ns else {
+        return Ok((relative_ns, false));
+    };
+    let timestamp_ns = i128::from(start_time_ns) + i128::from(relative_ns);
+    let timestamp_ns =
+        u64::try_from(timestamp_ns).map_err(|_| unsupported_log("日志起始时间超出可表示范围"))?;
+    Ok((timestamp_ns, true))
+}
+
 fn scan_reader(
     reader: &mut dyn CanFrameSource,
     catalog: &SignalCatalog,
     selected_mask: &[bool],
 ) -> Result<FileScan> {
     let signal_count = selected_mask.len();
-    let mut raw_points: Vec<Vec<(u64, f64)>> = (0..signal_count).map(|_| Vec::new()).collect();
+    let mut raw_points: Vec<Vec<(u64, f64, bool)>> =
+        (0..signal_count).map(|_| Vec::new()).collect();
     let mut minute_buckets: Vec<BTreeMap<u64, MinuteBucket>> =
         (0..signal_count).map(|_| BTreeMap::new()).collect();
     let mut hour_buckets: Vec<BTreeMap<u64, MinuteBucket>> =
@@ -216,9 +230,15 @@ fn scan_reader(
     let mut first_ns = None;
     let mut last_ns = None;
     let mut frame = CanFrame::default();
+    let mut start_time_ns = None;
+    let mut start_time_loaded = false;
 
     while reader.next_frame_into(&mut frame)? {
-        let timestamp_ns = frame.timestamp_ns;
+        if !start_time_loaded {
+            start_time_ns = reader.start_time_ns();
+            start_time_loaded = true;
+        }
+        let (timestamp_ns, has_date) = absolute_timestamp(frame.timestamp_ns, start_time_ns)?;
         first_ns.get_or_insert(timestamp_ns);
         last_ns = Some(timestamp_ns);
 
@@ -248,16 +268,19 @@ fn scan_reader(
                 continue;
             };
 
-            raw_points[index].push((timestamp_ns, value));
+            raw_points[index].push((timestamp_ns, value, has_date));
 
             let minute = timestamp_ns / MINUTE_NS;
             minute_buckets[index]
                 .entry(minute)
                 .or_default()
-                .update(value);
+                .update(value, value, value, 1, has_date);
 
             let hour = timestamp_ns / HOUR_NS;
-            hour_buckets[index].entry(hour).or_default().update(value);
+            hour_buckets[index]
+                .entry(hour)
+                .or_default()
+                .update(value, value, value, 1, has_date);
         }
     }
 
@@ -276,9 +299,10 @@ fn scan_reader(
 
         let points = raw
             .into_iter()
-            .map(|(timestamp_ns, value)| ChartPoint {
+            .map(|(timestamp_ns, value, has_date)| ChartPoint {
                 timestamp_ns,
                 time: String::new(),
+                has_date,
                 value,
                 min: value,
                 max: value,
@@ -299,13 +323,17 @@ fn scan_reader(
 
         let points = buckets
             .into_iter()
-            .map(|(minute, bucket)| ChartPoint {
-                timestamp_ns: minute * MINUTE_NS,
-                time: minute.to_string(),
-                value: bucket.mean(),
-                min: bucket.min_value,
-                max: bucket.max_value,
-                count: bucket.count,
+            .map(|(minute, bucket)| {
+                let timestamp_ns = minute * MINUTE_NS;
+                ChartPoint {
+                    timestamp_ns,
+                    time: String::new(),
+                    has_date: bucket.has_date,
+                    value: bucket.mean(),
+                    min: bucket.min_value,
+                    max: bucket.max_value,
+                    count: bucket.count,
+                }
             })
             .collect();
 
@@ -322,13 +350,17 @@ fn scan_reader(
 
         let points = buckets
             .into_iter()
-            .map(|(hour, bucket)| ChartPoint {
-                timestamp_ns: hour * HOUR_NS,
-                time: hour.to_string(),
-                value: bucket.mean(),
-                min: bucket.min_value,
-                max: bucket.max_value,
-                count: bucket.count,
+            .map(|(hour, bucket)| {
+                let timestamp_ns = hour * HOUR_NS;
+                ChartPoint {
+                    timestamp_ns,
+                    time: String::new(),
+                    has_date: bucket.has_date,
+                    value: bucket.mean(),
+                    min: bucket.min_value,
+                    max: bucket.max_value,
+                    count: bucket.count,
+                }
             })
             .collect();
 
@@ -399,15 +431,13 @@ fn merge_buckets(
             let target = buckets.entry(series.signal_index).or_default();
             for point in series.points {
                 let bucket = target.entry(point.timestamp_ns / bucket_ns).or_default();
-                if bucket.count == 0 {
-                    bucket.min_value = point.min;
-                    bucket.max_value = point.max;
-                } else {
-                    bucket.min_value = bucket.min_value.min(point.min);
-                    bucket.max_value = bucket.max_value.max(point.max);
-                }
-                bucket.sum += point.value * point.count as f64;
-                bucket.count += point.count;
+                bucket.update(
+                    point.value,
+                    point.min,
+                    point.max,
+                    point.count,
+                    point.has_date,
+                );
             }
         }
     }
@@ -417,13 +447,17 @@ fn merge_buckets(
         .map(|(signal_index, buckets)| {
             let points = buckets
                 .into_iter()
-                .map(|(bucket_index, bucket)| ChartPoint {
-                    timestamp_ns: bucket_index * bucket_ns,
-                    time: bucket_index.to_string(),
-                    value: bucket.mean(),
-                    min: bucket.min_value,
-                    max: bucket.max_value,
-                    count: bucket.count,
+                .map(|(bucket_index, bucket)| {
+                    let timestamp_ns = bucket_index * bucket_ns;
+                    ChartPoint {
+                        timestamp_ns,
+                        time: String::new(),
+                        has_date: bucket.has_date,
+                        value: bucket.mean(),
+                        min: bucket.min_value,
+                        max: bucket.max_value,
+                        count: bucket.count,
+                    }
                 })
                 .collect();
             SignalSeries {
@@ -587,8 +621,10 @@ mod tests {
             offset: 0.0,
         };
 
-        let mut frame = CanFrame::default();
-        frame.len = 10;
+        let mut frame = CanFrame {
+            len: 10,
+            ..Default::default()
+        };
         frame.data[8] = 0x04;
         frame.data[9] = 0x20;
 
@@ -603,7 +639,8 @@ mod tests {
     fn keeps_raw_and_envelope_series() {
         let point = ChartPoint {
             timestamp_ns: 0,
-            time: "0.000s".into(),
+            time: "00:00:00.000".into(),
+            has_date: false,
             value: 10.0,
             min: 5.0,
             max: 15.0,
@@ -639,7 +676,8 @@ mod tests {
                     signal_index: 0,
                     points: vec![ChartPoint {
                         timestamp_ns: 0,
-                        time: "0".into(),
+                        time: "00:00:00.000".into(),
+                        has_date: false,
                         value: 10.0,
                         min: 5.0,
                         max: 15.0,
@@ -656,7 +694,8 @@ mod tests {
                     signal_index: 0,
                     points: vec![ChartPoint {
                         timestamp_ns: 0,
-                        time: "0".into(),
+                        time: "00:00:00.000".into(),
+                        has_date: false,
                         value: 20.0,
                         min: 18.0,
                         max: 22.0,
@@ -736,14 +775,28 @@ mod tests {
         zip.finish().unwrap();
 
         let result = scan_logs(&[gzip_path, zip_path], &catalog, &[0]).unwrap();
-        assert_eq!(result.start_ns, Some(0));
-        assert_eq!(result.end_ns, Some(500_000_000));
+        let start_ns =
+            crate::time::parse_asc_date(b"date Thu Dec 03 10:00:00 2026").unwrap() as u64;
+        assert_eq!(result.start_ns, Some(start_ns));
+        assert_eq!(result.end_ns, Some(start_ns + 500_000_000));
+        assert!(result.raw[0].points.iter().all(|point| point.has_date));
+        assert_eq!(result.raw[0].points[0].timestamp_ns, start_ns);
         let values = result.raw[0]
             .points
             .iter()
             .map(|point| point.value)
             .collect::<Vec<_>>();
         assert_eq!(values, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+
+        let relative_path = directory.join("relative.asc");
+        std::fs::write(
+            &relative_path,
+            "base hex timestamps absolute\n0.100000 1 100 Rx d 8 0A 00 00 00 00 00 00 00\n",
+        )
+        .unwrap();
+        let relative = scan_logs(&[relative_path], &catalog, &[0]).unwrap();
+        assert_eq!(relative.start_ns, Some(100_000_000));
+        assert!(!relative.raw[0].points[0].has_date);
 
         std::fs::remove_dir_all(directory).unwrap();
     }

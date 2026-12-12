@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::error::{Error, LogFormat, ParseErrorKind, ParseLocation, Result};
 use crate::frame::{CanFrame, CanFrameSource};
+use crate::time::parse_ole_datetime;
 
 const FD_PAYLOAD_LEN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
 
@@ -61,6 +62,7 @@ pub struct TrcReader<R> {
     line: Vec<u8>,
     line_no: u64,
     columns: Option<ColumnLayout>,
+    start_time_ns: Option<i64>,
 }
 
 impl TrcReader<BufReader<File>> {
@@ -76,11 +78,16 @@ impl<R: BufRead> TrcReader<R> {
             line: Vec::with_capacity(256),
             line_no: 0,
             columns: None,
+            start_time_ns: None,
         }
     }
 }
 
 impl<R: BufRead> CanFrameSource for TrcReader<R> {
+    fn start_time_ns(&self) -> Option<i64> {
+        self.start_time_ns
+    }
+
     fn next_frame_into(&mut self, out: &mut CanFrame) -> Result<bool> {
         loop {
             self.line.clear();
@@ -96,6 +103,11 @@ impl<R: BufRead> CanFrameSource for TrcReader<R> {
             }
 
             if line[0] == b';' {
+                if let Some(value) = line.strip_prefix(b";$STARTTIME=") {
+                    self.start_time_ns = std::str::from_utf8(trim_ascii(value))
+                        .ok()
+                        .and_then(parse_ole_datetime);
+                }
                 if let Some(layout) = parse_header(line, self.line_no)? {
                     self.columns = Some(layout);
                 }
@@ -255,11 +267,11 @@ fn parse_modern(line: &[u8], layout: ColumnLayout, line_no: u64) -> Result<Optio
     };
 
     if !is_rtr {
-        for index in 0..actual_len as usize {
+        for slot in frame.data.iter_mut().take(actual_len as usize) {
             let token = tokens
                 .next()
                 .ok_or_else(|| trc_error(line_no, ParseErrorKind::InvalidPayload))?;
-            frame.data[index] = parse_hex_u8(token)
+            *slot = parse_hex_u8(token)
                 .ok_or_else(|| trc_error(line_no, ParseErrorKind::InvalidPayload))?;
         }
         frame.len = actual_len;
@@ -356,11 +368,11 @@ fn parse_legacy(line: &[u8], line_no: u64) -> Result<Option<CanFrame>> {
         return Ok(Some(frame));
     }
 
-    for index in 0..dlc as usize {
+    for slot in frame.data.iter_mut().take(dlc as usize) {
         let token = tokens
             .next()
             .ok_or_else(|| trc_error(line_no, ParseErrorKind::InvalidPayload))?;
-        frame.data[index] = parse_hex_u8(token)
+        *slot = parse_hex_u8(token)
             .ok_or_else(|| trc_error(line_no, ParseErrorKind::InvalidPayload))?;
     }
     frame.len = dlc;

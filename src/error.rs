@@ -35,7 +35,6 @@ pub enum ParseErrorKind {
     InvalidId,
     InvalidDlc,
     InvalidPayload,
-    UnsupportedRecord,
     UnexpectedEof,
 }
 

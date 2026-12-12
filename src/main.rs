@@ -4,9 +4,9 @@ mod decode;
 mod error;
 #[allow(dead_code)]
 mod frame;
-#[allow(dead_code)]
 mod readers;
 mod synced_chart;
+mod time;
 mod ui;
 
 use crate::ui::ui;

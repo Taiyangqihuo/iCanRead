@@ -6,6 +6,7 @@ use flate2::read::{GzDecoder, ZlibDecoder};
 
 use crate::error::{Error, LogFormat, ParseErrorKind, ParseLocation, Result};
 use crate::frame::{CanFrame, CanFrameSource};
+use crate::time::parse_blf_system_time;
 
 const FILE_HEADER_SIZE: usize = 72;
 const OBJECT_HEADER_SIZE: usize = 16;
@@ -31,6 +32,7 @@ pub struct BlfReader<R> {
     tail: Vec<u8>,
     container_pos: usize,
     offset: u64,
+    start_time_ns: Option<i64>,
 }
 
 impl BlfReader<BufReader<File>> {
@@ -53,6 +55,8 @@ impl<R: Read> BlfReader<R> {
             return Err(blf_error(0, ParseErrorKind::MalformedRecord));
         }
 
+        let start_time_ns = parse_blf_system_time(&header[40..56]);
+
         if header_size > FILE_HEADER_SIZE {
             skip_exact(&mut reader, header_size - FILE_HEADER_SIZE)?;
         }
@@ -64,6 +68,7 @@ impl<R: Read> BlfReader<R> {
             tail: Vec::new(),
             container_pos: 0,
             offset: header_size as u64,
+            start_time_ns,
         })
     }
 
@@ -151,6 +156,10 @@ impl<R: Read> BlfReader<R> {
 }
 
 impl<R: Read> CanFrameSource for BlfReader<R> {
+    fn start_time_ns(&self) -> Option<i64> {
+        self.start_time_ns
+    }
+
     fn next_frame_into(&mut self, out: &mut CanFrame) -> Result<bool> {
         loop {
             if self.container_pos < self.container_buf.len() {
